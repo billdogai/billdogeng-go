@@ -4,7 +4,7 @@
 
 Official **BilldogEng** server SDK for Go — the engagement suite for server-side
 use: Analytics, Feature Flags (remote + local evaluation), Surveys (data API),
-Messaging dispatch, and LLM observability.
+Messaging dispatch, LLM observability, and BillDog Auth session-token verification.
 
 Part of [BillDog](https://billdog.io). It has the same wire format and method
 surface as the [Node SDK](https://www.npmjs.com/package/billdogeng-node) and every
@@ -34,56 +34,165 @@ import (
 )
 
 func main() {
-	bd, err := billdogeng.New("bd_test_xxx", billdogeng.Options{
-		LocalEvaluation: true,
+	// One client per process
+	client, err := billdogeng.New("bd_secret_test_xxx", billdogeng.Options{
+		LocalEvaluation: true, // evaluate feature flags in this process
+		// Attach every event to its user
+		BeforeSend: func(event billdogeng.WireEvent) *billdogeng.WireEvent {
+			if event.EventName != "$groupidentify" {
+				event.Properties["$user_id"] = event.UserID
+			}
+			return &event
+		},
 	})
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer bd.Shutdown() // flush + stop the background flush timer
+	// When the process exits: send the queue and stop the timer
+	defer func() {
+		if err := client.Shutdown(); err != nil {
+			log.Println("BillDog events not sent:", err)
+		}
+	}()
 
+	// Analytics: queued, then sent in batches (4th argument: groups)
+	client.Capture("user-123", "order_shipped", billdogeng.Properties{"items_count": 3}, nil)
+	client.Capture("user-123", "project_created", nil, billdogeng.Groups{"company": "acme"})
+	client.SetPersonProperties("user-123", billdogeng.PersonPropertyOps{
+		Set: billdogeng.Properties{"plan": "pro"},
+	})
+
+	// Feature flags: pass what the flag's conditions use, the same on every read
 	ctx := context.Background()
-
-	// Analytics — batched, flushed on FlushAt / FlushInterval / Shutdown.
-	bd.Capture("user-123", "order_completed", billdogeng.Properties{"revenue": 49.99}, nil)
-	bd.Identify("user-123", billdogeng.Properties{"plan": "pro"})
-	bd.GroupIdentify("company", "acme", billdogeng.Properties{"seats": 50})
-	bd.Alias("user-123", "anon-abc")
-
-	// Feature flags (local evaluation — deterministic murmurhash3 bucketing).
-	on, _ := bd.IsFeatureEnabled(ctx, "new_checkout", "user-123", nil)
-	variant, _ := bd.GetFeatureFlag(ctx, "pricing_test", "user-123", &billdogeng.FlagEvalOptions{
+	opts := &billdogeng.FlagEvalOptions{
+		Country:          "US",
 		PersonProperties: billdogeng.Properties{"plan": "pro"},
-	})
-	_ = on
-	_ = variant
-
-	// Surveys data API.
-	list, _ := bd.Surveys.List(ctx, "user-123", "")
-	if len(list) > 0 {
-		start, _ := bd.Surveys.Start(ctx, list[0].ID, &billdogeng.SurveyContext{CustomerID: "user-123"})
-		_ = bd.Surveys.Submit(ctx, list[0].ID, []billdogeng.SurveyAnswer{
-			{QuestionID: "q1", AnswerText: "great"},
-		}, &billdogeng.SurveyContext{RespondentID: start.RespondentID}, nil)
 	}
+	on, err := client.IsFeatureEnabled(ctx, "new_checkout", "user-123", opts)
+	if err != nil {
+		on = false // BillDog could not be reached: treat the flag as off
+	}
+	if on {
+		variant, _ := client.GetFeatureFlag(ctx, "new_checkout", "user-123", opts)
+		log.Println("variant:", variant)
+	}
+}
+```
 
-	// Messaging dispatch (Bearer JWT auth, not X-BillDog-API-Key).
-	bd.Messaging.Dispatch(ctx, billdogeng.DispatchParams{
-		ProjectID:   "project-uuid",
-		Channel:     "push",
-		Content:     billdogeng.Properties{"title": "Hi", "body": "There"},
-		Targeting:   &billdogeng.MessagingTargeting{Type: "all"},
-		Scheduling:  &billdogeng.MessagingScheduling{DeliveryType: "immediate"},
-		AccessToken: "supabase-session-jwt",
+Before you rely on it:
+
+- **Keep the before-send hook.** On 1.2.1-beta.1 and earlier it is what attaches an
+  event to its user. Without it, events are stored with no customer.
+- **User ID:** pass the same ID your app passes to `logIn`. An ID BillDog has not
+  seen creates a customer, unless it is a UUID: log that user in from the app
+  first, or the event has no customer.
+- **User properties:** save them with `SetPersonProperties()`. It reports no error, and `Flush()`
+  does not wait for it. In a script that exits right away, or when a value must
+  be saved, call `POST /v1/user-properties` and check the answer.
+- **`Identify()` and `GroupIdentify()` only record an event**; they save no
+  properties. `Alias()` moves no purchases or entitlements.
+- **Consent:** if **Require consent (server-enforced)** is on in Project Settings →
+  Privacy (the default for EU projects), BillDog drops the events, user properties
+  and survey answers this SDK sends, and the call still succeeds. Only events with
+  purchase, subscription or entitlement in the name are kept. See
+  [the guide](https://billdog.io/docs/server-sdk), section 3.
+- **Flags that BillDog evaluates** (local evaluation off, or a condition on a
+  segment, cohort, survey answer, past event or group property): on 1.2.1-beta.1
+  and earlier they read as `true` instead of the variant key and have no variant
+  payload, and the country, platform and version options are not sent.
+
+## Surveys (data API)
+
+Survey, question and choice ids are UUIDs. `Surveys.List()` returns the survey's;
+`Surveys.Fetch()` returns the others, in `pages[].questions[]`. Name the customer on
+every call, or the response stays anonymous. An idempotency key is optional; use a
+new one for each response, because BillDog drops the answers of a second response
+that reuses one.
+
+```go
+func submitSurvey(ctx context.Context, client *billdogeng.Client) error {
+	start, err := client.Surveys.Start(ctx, "survey-uuid", &billdogeng.SurveyContext{CustomerID: "user-123"})
+	if err != nil {
+		return err
+	}
+	return client.Surveys.Submit(ctx, "survey-uuid", []billdogeng.SurveyAnswer{
+		{QuestionID: "question-uuid", AnswerText: "great"},
+	}, &billdogeng.SurveyContext{CustomerID: "user-123", RespondentID: start.RespondentID}, nil)
+}
+```
+
+## Messaging dispatch
+
+Send a push, email, SMS or in-app message from a script that a person runs. The call
+does not use the API key: it takes the dashboard session JWT of a project owner,
+admin or developer, and that token expires. For automatic messages, build a journey
+in the dashboard.
+
+- **There is no sandbox for this call.** It messages the project's real subscribers,
+  also from a `bd_secret_test_` client. Try it on yourself first: in Messaging →
+  Subscribers, click the send icon on your row and copy the value under
+  **Subscriber IDs**.
+- **Do not use the SDK for it.** `Messaging.Dispatch` gives up after 10 seconds and
+  repeats the call up to three times, and each repeat is a new send. Its retries
+  can't be turned off, so send one plain request, as below.
+- **After a timeout, a network error or a 5xx, do not send it again.** Some people
+  may already have the message. Check Messaging → Messages first.
+- **Always set the targeting.** Without it the message goes to everyone.
+
+```go
+import (
+	"bytes"
+	"encoding/json"
+	"log"
+	"net/http"
+	"os"
+	"time"
+)
+
+func sendMessage() {
+	body, _ := json.Marshal(map[string]any{
+		"action":     "send",
+		"project_id": "project-uuid",
+		"channel":    "push", // push | email | sms | in-app | live-activity
+		"content":    map[string]any{"title": "Hi", "body": "There"},
+		"targeting":  map[string]any{"type": "individual", "subscriberIds": []string{"your-own-subscriber-uuid"}},
+		"scheduling": map[string]any{"deliveryType": "immediate"},
 	})
+	req, err := http.NewRequest("POST", "https://api.billdog.io/v1/messaging-dispatch", bytes.NewReader(body))
+	if err != nil {
+		log.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+os.Getenv("BILLDOG_ACCESS_TOKEN")) // dashboard session JWT
 
-	// LLM observability.
-	bd.Llm.CaptureTrace(ctx, billdogeng.LlmTraceParams{
+	resp, err := (&http.Client{Timeout: 160 * time.Second}).Do(req)
+	if err != nil {
+		// It may have been delivered. Check Messaging → Messages; do not send it again.
+		log.Fatal("dispatch result unknown: ", err)
+	}
+	defer resp.Body.Close()
+	log.Println("dispatch answered", resp.Status) // 4xx: refused. 5xx: it may have been delivered
+}
+```
+
+## LLM observability
+
+Record a trace after you have answered your user: the call waits for an answer,
+retries and can fail. BillDog stores the input and output text in full, so remove
+personal data first. Neither may be empty, and the whole trace must stay under 64 KB.
+
+```go
+// In a goroutine: your response does not wait for it
+go func() {
+	err := client.CaptureTrace(context.Background(), billdogeng.LlmTraceParams{
 		TraceID: "t-1", SpanID: "s-1", Model: "claude-opus-4-8",
-		InputText: "hello", OutputText: "hi",
+		InputText: "prompt", OutputText: "completion",
 		PromptTokens: 10, CompletionTokens: 5, DurationMs: 123, CostUsd: 0.002,
 	}, nil)
-}
+	if err != nil {
+		log.Println("LLM trace not saved:", err)
+	}
+}()
 ```
 
 ## Configuration (`Options`)
@@ -97,12 +206,11 @@ func main() {
 | `Gzip`             | `true`                        | Gzip large request bodies. Use `Options{}.WithGzip(false)` to disable. |
 | `LocalEvaluation`  | `false`                       | Enable local (server-side) feature-flag evaluation.  |
 | `RequestTimeoutMs` | `10000`                       | Per-request timeout (ms).                            |
-| `MaxRetries`       | `3`                           | Retry attempts for 5xx / network errors.             |
+| `MaxRetries`       | `3`                           | Retry attempts for 408 / 429 / 5xx / network errors. `0` means the default, 3. |
 | `EnableLogging`    | `false`                       | Verbose diagnostics to stderr.                       |
 
-Auth: every request sends `X-BillDog-API-Key: <apiKey>` (`bd_test_*` sandbox /
-`bd_live_*` live), except messaging-dispatch which uses a Bearer JWT, and the
-LLM endpoint which uses `X-BillDog-API-Key`.
+Auth: every request sends `X-BillDog-API-Key: <apiKey>` (`bd_secret_test_…` sandbox /
+`bd_secret_live_…` production), except messaging-dispatch, which uses a Bearer JWT.
 
 ## Quota limits (`quota_limited`)
 
@@ -168,19 +276,34 @@ hand-ports of the murmur hash once all agreed with each other and all disagreed
 with the server):
 
 - `conformance_test.go` → `tests/fixtures/flag-bucketing.json` (rollout + variant bucketing)
-- `targeting_conformance_test.go` → `tests/fixtures/flag-targeting.json` (145 rule × context vectors,
+- `targeting_conformance_test.go` → `tests/fixtures/flag-targeting.json` (rule × context vectors,
   the COLD contract, and local group membership)
 
 ## BillDog Auth
 
-Session-token verification is **not available in this SDK yet**.
-[`billdogeng-node`](https://www.npmjs.com/package/billdogeng-node) is the only
-server SDK that can verify a BillDog Auth token offline today.
+`auth.VerifyToken(token, auth.VerifyOptions{ProjectID: "…"})`, in the package
+`github.com/billdogai/billdogeng-go/auth`, checks a session token's signature
+locally and returns its claims. `Environment` defaults to `"production"`. Copy the
+full example from the [Server SDK guide, section 8](https://billdog.io/docs/server-sdk).
+It handles these cases:
 
-Until it lands here, either verify in a Node service, or call the
-`auth-introspect` endpoint over HTTP — that costs a network round-trip per
-check, and in exchange tells you whether the session is live *right now* rather
-than only that the token was valid when it was issued.
+- **No signing keys.** The SDK fetches them from BillDog and caches them. A process
+  that starts while BillDog is unreachable fails with code `jwks_unavailable`: answer
+  503, not 401.
+- **Two-factor not set up yet** (`sts: "pending"`). `VerifyToken` refuses that token
+  with code `session_not_active`. Versions 1.2.1-beta.1 and earlier accept that token:
+  there, also check `claims.Sts == "active"`.
+- **A cut entitlement list.** `auth.HasEntitlement(claims, "pro")` looks only in the
+  token's list, which holds at most 64 entries. When it returns `false`, check
+  `auth.EntitlementsComplete(claims)`; if that is `false` too, `auth.Introspect` has
+  the full list.
+- **A signed-out session.** A token lasts 90 seconds, and the SDK allows 60 more for
+  clock differences, so the old token can pass for up to about 150 seconds.
+  `auth.Introspect(token, apiKey, "")` tells you whether the session is live *right
+  now*. It answers `Active: true` for a pending session too, so check `Claims.Sts`.
+- **The `auth.Introspect` limit.** BillDog accepts 3 calls in 10 seconds for each
+  token, then answers 429, so don't call it on every request. A 429, a 5xx or a
+  network error means "could not check": answer 503, not 401.
 
 ## Documentation and resources
 
