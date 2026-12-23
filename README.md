@@ -14,7 +14,7 @@ Full guide: [billdog.io/docs/server-sdk](https://billdog.io/docs/server-sdk).
 ## Install
 
 ```sh
-go get github.com/billdogai/billdogeng-go@v1.2.1-beta.1
+go get github.com/billdogai/billdogeng-go@v1.2.1-beta.2
 ```
 
 ```go
@@ -132,9 +132,10 @@ in the dashboard.
   also from a `bd_secret_test_` client. Try it on yourself first: in Messaging →
   Subscribers, click the send icon on your row and copy the value under
   **Subscriber IDs**.
-- **Do not use the SDK for it.** `Messaging.Dispatch` gives up after 10 seconds and
-  repeats the call up to three times, and each repeat is a new send. Its retries
-  can't be turned off, so send one plain request, as below.
+- **Do not use 1.2.1-beta.1 or earlier for it.** There, `Messaging.Dispatch` gives up
+  after 10 seconds and repeats the call up to three times. The message still goes out
+  once, but you get an error while it may still be going out. Those retries can't be
+  turned off, so send one plain request, as below.
 - **After a timeout, a network error or a 5xx, do not send it again.** Some people
   may already have the message. Check Messaging → Messages first.
 - **Always set the targeting.** Without it the message goes to everyone.
@@ -195,6 +196,23 @@ go func() {
 }()
 ```
 
+## Verifying webhooks
+
+Check each delivery before you act on it.
+Pass the raw request body exactly as it arrived (parsing and re-encoding it changes
+the bytes), the request headers and the endpoint's signing secret (`whsec_…`). It
+returns false for a wrong signature and for a delivery more than 5 minutes from now,
+so a captured request can't be replayed later. While a secret is being rotated, each
+delivery is signed with both secrets and either one passes.
+
+```go
+body, _ := io.ReadAll(r.Body)
+if !billdogeng.VerifyWebhook(body, r.Header, os.Getenv("BILLDOG_WEBHOOK_SECRET")) {
+	http.Error(w, "bad signature", http.StatusBadRequest)
+	return
+}
+```
+
 ## Configuration (`Options`)
 
 | Field              | Default                       | Description                                          |
@@ -206,7 +224,7 @@ go func() {
 | `Gzip`             | `true`                        | Gzip large request bodies. Use `Options{}.WithGzip(false)` to disable. |
 | `LocalEvaluation`  | `false`                       | Enable local (server-side) feature-flag evaluation.  |
 | `RequestTimeoutMs` | `10000`                       | Per-request timeout (ms).                            |
-| `MaxRetries`       | `3`                           | Retry attempts for 408 / 429 / 5xx / network errors. `0` means the default, 3. |
+| `MaxRetries`       | `3`                           | Retry attempts for 408 / 429 / 5xx / network errors. `0` means the default, 3; `-1` turns retries off. A retry waits the server's `Retry-After` (60 s at most; a longer one ends the retries). |
 | `EnableLogging`    | `false`                       | Verbose diagnostics to stderr.                       |
 
 Auth: every request sends `X-BillDog-API-Key: <apiKey>` (`bd_secret_test_…` sandbox /
@@ -301,7 +319,7 @@ It handles these cases:
   clock differences, so the old token can pass for up to about 150 seconds.
   `auth.Introspect(token, apiKey, "")` tells you whether the session is live *right
   now*. It answers `Active: true` for a pending session too, so check `Claims.Sts`.
-- **The `auth.Introspect` limit.** BillDog accepts 3 calls in 10 seconds for each
+- **The `auth.Introspect` limit.** BillDog accepts 600 calls a minute for each
   token, then answers 429, so don't call it on every request. A 429, a 5xx or a
   network error means "could not check": answer 503, not 401.
 

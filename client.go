@@ -5,7 +5,7 @@
 //
 // Quickstart:
 //
-//	bd, err := billdogeng.New("bd_test_xxx", billdogeng.Options{LocalEvaluation: true})
+//	bd, err := billdogeng.New("bd_secret_test_xxx", billdogeng.Options{LocalEvaluation: true})
 //	if err != nil { log.Fatal(err) }
 //	bd.Capture("user-123", "order_completed", billdogeng.Properties{"revenue": 49.99}, nil)
 //	on, _ := bd.IsFeatureEnabled(ctx, "new_checkout", "user-123", nil)
@@ -84,6 +84,8 @@ func resolveOptions(o Options) *resolvedOptions {
 	}
 	if o.MaxRetries > 0 {
 		r.MaxRetries = o.MaxRetries
+	} else if o.MaxRetries < 0 {
+		r.MaxRetries = 0
 	}
 	r.EnableLogging = o.EnableLogging
 	if o.PersonProfiles != "" {
@@ -118,7 +120,7 @@ type Client struct {
 	Llm *Llm
 }
 
-// New constructs a Client. apiKey is required (bd_test_* sandbox / bd_live_* live).
+// New constructs a Client. apiKey is required (bd_secret_test_* sandbox / bd_secret_live_* production).
 //
 // An optional *http.Client may be supplied (primarily for tests) via the
 // variadic httpClient parameter; the first non-nil one wins.

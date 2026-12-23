@@ -26,7 +26,8 @@ type Options struct {
 	LocalEvaluation bool
 	// RequestTimeoutMs is the per-request timeout in milliseconds. Default 10000.
 	RequestTimeoutMs int
-	// MaxRetries is the number of retry attempts for 5xx / network errors. Default 3.
+	// MaxRetries is the number of retry attempts for 408 / 429 / 5xx / network
+	// errors. 0 means the default, 3; a negative value (-1) turns retries off.
 	MaxRetries int
 	// EnableLogging emits verbose diagnostics to stderr. Default false.
 	EnableLogging bool
@@ -249,11 +250,9 @@ type SurveyConfiguration = map[string]interface{}
 
 // MessagingTargeting mirrors the messaging-dispatch targeting object.
 type MessagingTargeting struct {
-	Type          string      `json:"type,omitempty"` // all|advanced|individual
-	Conditions    interface{} `json:"conditions,omitempty"`
-	SegmentIDs    []string    `json:"segmentIds,omitempty"`
-	Tags          []string    `json:"tags,omitempty"`
-	SubscriberIDs []string    `json:"subscriberIds,omitempty"`
+	Type string `json:"type,omitempty"` // all|advanced|individual
+	// SubscriberIDs goes with "individual". An "advanced" audience is the rule saved on the template.
+	SubscriberIDs []string `json:"subscriberIds,omitempty"`
 }
 
 // MessagingScheduling mirrors the messaging-dispatch scheduling object.

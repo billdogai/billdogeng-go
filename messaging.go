@@ -20,7 +20,8 @@ func newMessaging(t *transport) *Messaging {
 type DispatchResult = map[string]interface{}
 
 // Dispatch dispatches a message. Returns {sent, failed} (or {success:false, ...}
-// when no recipients match).
+// when no recipients match). Never repeated after a timeout, a network error or
+// a 5xx: some people may already have the message.
 func (m *Messaging) Dispatch(ctx context.Context, params DispatchParams) (DispatchResult, error) {
 	body := map[string]interface{}{
 		"action":     "send",
@@ -40,10 +41,11 @@ func (m *Messaging) Dispatch(ctx context.Context, params DispatchParams) (Dispat
 
 	var data DispatchResult
 	err := m.transport.request(ctx, requestOptions{
-		path:    "/messaging-dispatch",
-		body:    body,
-		headers: map[string]string{"Authorization": "Bearer " + params.AccessToken},
-		noGzip:  true,
+		path:     "/messaging-dispatch",
+		body:     body,
+		headers:  map[string]string{"Authorization": "Bearer " + params.AccessToken},
+		noGzip:   true,
+		sendOnce: true,
 	}, &data)
 	return data, err
 }

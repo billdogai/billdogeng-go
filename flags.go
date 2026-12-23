@@ -135,10 +135,6 @@ func (f *Flags) GetFeatureFlag(ctx context.Context, key, distinctID string, opts
 	if f.disabled {
 		return nil, nil
 	}
-	var personProps Properties
-	if opts != nil {
-		personProps = opts.PersonProperties
-	}
 	if f.localEvaluation {
 		if err := f.ensureDefinitions(ctx); err != nil {
 			return nil, err
@@ -165,7 +161,7 @@ func (f *Flags) GetFeatureFlag(ctx context.Context, key, distinctID string, opts
 	if opts != nil && opts.OnlyEvaluateLocally {
 		return nil, nil
 	}
-	m, err := f.fetchRemote(ctx, distinctID, personProps, groupsOf(opts))
+	m, err := f.fetchRemote(ctx, distinctID, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -200,10 +196,8 @@ func (f *Flags) GetFeatureFlagPayload(ctx context.Context, key, distinctID strin
 	if f.disabled {
 		return nil, nil
 	}
-	var personProps Properties
 	onlyLocal := false
 	if opts != nil {
-		personProps = opts.PersonProperties
 		onlyLocal = opts.OnlyEvaluateLocally
 	}
 	if err := f.ensureDefinitions(ctx); err != nil {
@@ -220,7 +214,7 @@ func (f *Flags) GetFeatureFlagPayload(ctx context.Context, key, distinctID strin
 		if onlyLocal {
 			return nil, nil // cannot resolve without the server
 		}
-		m, err := f.fetchRemote(ctx, distinctID, personProps, groupsOf(opts))
+		m, err := f.fetchRemote(ctx, distinctID, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -235,7 +229,7 @@ func (f *Flags) GetFeatureFlagPayload(ctx context.Context, key, distinctID strin
 		}
 		if cold {
 			// COLD conditions: resolve the verdict remotely rather than ignoring them.
-			m, err := f.fetchRemote(ctx, distinctID, personProps, groupsOf(opts))
+			m, err := f.fetchRemote(ctx, distinctID, opts)
 			if err != nil {
 				return nil, err
 			}
@@ -268,10 +262,8 @@ func (f *Flags) GetAllFlags(ctx context.Context, distinctID string, opts *FlagEv
 	if f.disabled {
 		return map[string]FlagValue{}, nil
 	}
-	var personProps Properties
 	onlyLocal := false
 	if opts != nil {
-		personProps = opts.PersonProperties
 		onlyLocal = opts.OnlyEvaluateLocally
 	}
 	if f.localEvaluation {
@@ -307,7 +299,7 @@ func (f *Flags) GetAllFlags(ctx context.Context, distinctID string, opts *FlagEv
 		var remote map[string]FlagValue
 		if needServer && !onlyLocal {
 			var err error
-			remote, err = f.fetchRemote(ctx, distinctID, personProps, groupsOf(opts))
+			remote, err = f.fetchRemote(ctx, distinctID, opts)
 			if err != nil {
 				return nil, err
 			}
@@ -327,7 +319,7 @@ func (f *Flags) GetAllFlags(ctx context.Context, distinctID string, opts *FlagEv
 	if onlyLocal {
 		return map[string]FlagValue{}, nil
 	}
-	m, err := f.fetchRemote(ctx, distinctID, personProps, groupsOf(opts))
+	m, err := f.fetchRemote(ctx, distinctID, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -472,35 +464,50 @@ func (f *Flags) fetchDefinitions(ctx context.Context) error {
 	return nil
 }
 
-func (f *Flags) fetchRemote(ctx context.Context, distinctID string, attributes Properties, groups map[string]string) (map[string]FlagValue, error) {
+func (f *Flags) fetchRemote(ctx context.Context, distinctID string, opts *FlagEvalOptions) (map[string]FlagValue, error) {
+	c := toAudienceContext(opts)
+	attributes, groups := c.CustomAttributes, c.Groups
 	if attributes == nil {
 		attributes = Properties{}
 	}
 	if groups == nil {
 		groups = map[string]string{}
 	}
+	body := map[string]interface{}{
+		"api_key":    f.apiKey,
+		"user_id":    distinctID,
+		"attributes": attributes,
+		// GROUP TARGETING: this param existed on the flag API and was silently DROPPED (the server had nowhere to put it). It now feeds the audience engine's group / group_property conditions.
+		"groups": groups,
+	}
+	for key, value := range map[string]string{
+		"country": c.Country, "platform": c.Platform, "app_version": c.AppVersion, "sdk_version": c.SdkVersion,
+	} {
+		if value != "" { // the server reads an empty value as given
+			body[key] = value
+		}
+	}
 	var data struct {
 		FeatureFlags map[string]FlagValue `json:"feature_flags"`
+		// FeatureFlags says on or off; FeatureFlagValues also names the variant.
+		FeatureFlagValues map[string]FlagValue `json:"feature_flag_values"`
 	}
 	err := f.transport.request(ctx, requestOptions{
-		path: "/experiment-config",
-		body: map[string]interface{}{
-			"api_key":    f.apiKey,
-			"user_id":    distinctID,
-			"attributes": attributes,
-			// GROUP TARGETING: this param existed on the flag API and was silently DROPPED (the server had nowhere to put it). It now feeds the audience engine's group / group_property conditions.
-			"groups": groups,
-		},
+		path:    "/experiment-config",
+		body:    body,
 		headers: map[string]string{"X-BillDog-API-Key": f.apiKey},
 		noGzip:  true,
 	}, &data)
 	if err != nil {
 		return nil, err
 	}
-	if data.FeatureFlags == nil {
-		return map[string]FlagValue{}, nil
+	out := map[string]FlagValue{}
+	for _, flags := range []map[string]FlagValue{data.FeatureFlags, data.FeatureFlagValues} {
+		for key, value := range flags {
+			out[key] = value
+		}
 	}
-	return data.FeatureFlags, nil
+	return out, nil
 }
 
 // reportFeatureFlagCalled emits the `$feature_flag_called` exposure event (PostHog parity) — the record

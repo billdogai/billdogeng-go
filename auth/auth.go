@@ -330,6 +330,15 @@ func VerifyToken(token string, options VerifyOptions) (*SessionClaims, error) {
 		}
 	}
 
+	// The session must be signed in. A person who has passed their password but
+	// still owes a second factor holds a genuine token with sts "pending"; every
+	// check above passes for it. A token with no sts is refused too: every
+	// session token BillDog Auth mints carries the claim, so its absence means
+	// this is not a session token, not that the session is active.
+	if claims.Sts != "active" {
+		return nil, &AuthError{Message: "Session is not active.", Code: "session_not_active"}
+	}
+
 	return &claims, nil
 }
 

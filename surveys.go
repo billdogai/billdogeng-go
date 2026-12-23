@@ -1,6 +1,10 @@
 package billdogeng
 
-import "context"
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+)
 
 // Surveys is the Surveys DATA API (no UI rendering). Wraps the bdsurvey-*
 // edge functions.
@@ -118,9 +122,9 @@ func (s *Surveys) Abandon(ctx context.Context, surveyID, respondentID string, ou
 
 func (s *Surveys) buildBody(action, surveyID string, answers []SurveyAnswer, sctx *SurveyContext) map[string]interface{} {
 	body := map[string]interface{}{
-		"action":     action,
-		"api_key":    s.apiKey,
-		"survey_id":  surveyID,
+		"action":    action,
+		"api_key":   s.apiKey,
+		"survey_id": surveyID,
 	}
 	if answers != nil {
 		body["answers"] = answers
@@ -158,6 +162,14 @@ func (s *Surveys) buildBody(action, surveyID string, answers []SurveyAnswer, sct
 		}
 		if sctx.IdempotencyKey != "" {
 			body["idempotency_key"] = sctx.IdempotencyKey
+		}
+	}
+	// A retried start or submit must not record a second response. A known
+	// respondent is completed only once, so it needs no key.
+	if (action == "start" || action == "submit") && body["respondent_id"] == nil && body["idempotency_key"] == nil {
+		key := make([]byte, 16)
+		if _, err := rand.Read(key); err == nil {
+			body["idempotency_key"] = hex.EncodeToString(key)
 		}
 	}
 	return body

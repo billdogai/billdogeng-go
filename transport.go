@@ -9,6 +9,8 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -34,12 +36,17 @@ type requestOptions struct {
 	headers map[string]string
 	// noGzip disables gzip for this request even when config.gzip is true.
 	noGzip bool
+	// sendOnce is for a call that acts each time it arrives (a message send).
+	// After a timeout, a network error or a 5xx the server may already have
+	// acted, so only a 429, which is refused before any work, is retried.
+	sendOnce bool
 }
 
 // transport is a thin HTTP client around net/http with:
 //   - per-request timeout via context
 //   - optional gzip request bodies
-//   - exponential backoff retry (1s, 2s, 4s ...) for 5xx / 429 / network errors
+//   - retry for 5xx / 429 / network errors, waiting the server's Retry-After
+//     when it sent one, else 1s, 2s, 4s ...
 //   - unwrapping of the {success, data, meta} envelope (required on 2xx)
 type transport struct {
 	cfg transportConfig
@@ -62,6 +69,29 @@ func isRetryable(status int) bool {
 	return status == 0 || status == 408 || status == 429 || (status >= 500 && status <= 599)
 }
 
+// Retry timing, shared by every BillDog server SDK
+// (native-sdks/_test-fixtures/server/retry_after.json is the contract).
+const (
+	RetryAfterMaxSeconds = 60
+	BackoffBaseMs        = 1000
+)
+
+// RetryDelay is the wait before retry number attempt (from 1), and false to
+// stop now. A Retry-After of whole seconds up to RetryAfterMaxSeconds is the
+// wait; a longer one means the limit will not clear soon, so the error is
+// returned instead of waiting; anything else falls back to exponential backoff.
+func RetryDelay(attempt int, retryAfter string) (time.Duration, bool) {
+	raw := strings.TrimSpace(retryAfter)
+	if raw != "" && strings.Trim(raw, "0123456789") == "" {
+		seconds, err := strconv.Atoi(raw)
+		if err != nil || seconds > RetryAfterMaxSeconds {
+			return 0, false
+		}
+		return time.Duration(seconds) * time.Second, true
+	}
+	return time.Duration(BackoffBaseMs*(1<<(attempt-1))) * time.Millisecond, true
+}
+
 // request performs a request with retry/backoff and unmarshals the (unwrapped)
 // JSON response into out (which may be nil to discard the body).
 func (t *transport) request(ctx context.Context, opts requestOptions, out interface{}) error {
@@ -70,17 +100,8 @@ func (t *transport) request(ctx context.Context, opts requestOptions, out interf
 
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if attempt > 0 {
-			backoff := time.Duration(1000*(1<<(attempt-1))) * time.Millisecond // 1s,2s,4s
-			t.logf("retry %d/%d after %s -> %s", attempt, t.cfg.maxRetries, backoff, opts.path)
-			select {
-			case <-time.After(backoff):
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}
-
-		err := t.attempt(ctx, url, opts, out)
+		var retryAfter string
+		err := t.attempt(ctx, url, opts, out, &retryAfter)
 		if err == nil {
 			return nil
 		}
@@ -89,10 +110,25 @@ func (t *transport) request(ctx context.Context, opts requestOptions, out interf
 			return err
 		}
 		lastErr = be
-		if !isRetryable(be.Status) || attempt == maxAttempts-1 {
+		retryable := isRetryable(be.Status)
+		if opts.sendOnce {
+			retryable = be.Status == http.StatusTooManyRequests
+		}
+		if !retryable || attempt == maxAttempts-1 {
 			return be
 		}
-		t.logf("request failed (status %d), will retry: %s", be.Status, be.Message)
+		// Retry-After when the server sent one (every 429 does), else 1s, 2s, 4s ...
+		delay, retry := RetryDelay(attempt+1, retryAfter)
+		if !retry {
+			t.logf("request failed (status %d); Retry-After is beyond %ds, not retrying", be.Status, RetryAfterMaxSeconds)
+			return be
+		}
+		t.logf("request failed (status %d), retry %d/%d after %s -> %s: %s", be.Status, attempt+1, t.cfg.maxRetries, delay, opts.path, be.Message)
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	if lastErr != nil {
 		return lastErr
@@ -100,7 +136,8 @@ func (t *transport) request(ctx context.Context, opts requestOptions, out interf
 	return newError("request failed", 0, "", nil)
 }
 
-func (t *transport) attempt(ctx context.Context, url string, opts requestOptions, out interface{}) error {
+// attempt makes one request. A non-2xx answer's Retry-After header is written to retryAfter.
+func (t *transport) attempt(ctx context.Context, url string, opts requestOptions, out interface{}, retryAfter *string) error {
 	method := http.MethodGet
 	var bodyReader io.Reader
 	headers := map[string]string{
@@ -165,6 +202,7 @@ func (t *transport) attempt(ctx context.Context, url string, opts requestOptions
 	}
 
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		*retryAfter = res.Header.Get("Retry-After")
 		msg := fmt.Sprintf("HTTP %d", res.StatusCode)
 		code := ""
 		if m, ok := parsed.(map[string]interface{}); ok {
